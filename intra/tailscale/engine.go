@@ -527,14 +527,23 @@ func (e *Engine) closeLocked() {
 //	IP          tailnet IP of an exit node
 //
 // While an exit node is chosen but not available, connections are refused, and
-// the DNS server only knows the devices of the tailnet.
+// the DNS server only knows the devices of the tailnet. Another choice than
+// before ends the open connections.
 func (e *Engine) SetExitNode(idOrIP string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.started {
 		return fmt.Errorf("engine not started")
 	}
-	e.exitNode.Store(&idOrIP) // from here on nothing goes out directly
+	// from here on nothing goes out directly
+	old := ""
+	if p := e.exitNode.Swap(&idOrIP); p != nil {
+		old = *p
+	}
+	if old != idOrIP {
+		// open connections would stay on the old path for as long as they live
+		defer e.conns.closeOpen()
+	}
 	return e.applyExitNodeLocked(idOrIP)
 }
 
@@ -1022,9 +1031,14 @@ func (c *connSet) remove(conn net.Conn) {
 }
 
 // closeAll closes every tracked connection and rejects future ones.
-func (c *connSet) closeAll() {
+func (c *connSet) closeAll() { c.closeConns(true) }
+
+// closeOpen closes every tracked connection; new ones are still welcome.
+func (c *connSet) closeOpen() { c.closeConns(false) }
+
+func (c *connSet) closeConns(last bool) {
 	c.mu.Lock()
-	c.closed = true
+	c.closed = c.closed || last
 	conns := c.conns
 	c.conns = nil
 	c.mu.Unlock()
