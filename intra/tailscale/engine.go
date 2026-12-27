@@ -1129,11 +1129,18 @@ func (e *Engine) serveDNSUDP(ctx context.Context, pc net.PacketConn) {
 	}
 }
 
+// Clients ask again after 5s; an answer after that would come too late.
+const udpQueryTimeout = 4 * time.Second
+
 func (e *Engine) relayUDPQuery(ctx context.Context, pc net.PacketConn, client net.Addr, query []byte) {
-	resp, err := e.queryDNS(ctx, query, "udp", clientAddrPort(client))
+	qctx, cancel := context.WithTimeout(ctx, udpQueryTimeout)
+	defer cancel()
+	resp, err := e.queryDNS(qctx, query, "udp", clientAddrPort(client))
 	if err != nil {
 		failLogf("ts-dns: udp query: %s", errReason(err))
-		return
+		if resp = servfail(query); resp == nil {
+			return
+		}
 	}
 	if _, err := pc.WriteTo(resp, client); err != nil {
 		elog.Printf("ts-dns: udp write client: %v", err)
@@ -1164,12 +1171,40 @@ func (e *Engine) handleDNSTCPConn(ctx context.Context, conn net.Conn) {
 		cancel()
 		if err != nil {
 			failLogf("ts-dns: tcp query: %s", errReason(err))
-			return
+			if resp = servfail(query); resp == nil {
+				return
+			}
 		}
 		if err := writeTCPMessage(conn, resp); err != nil {
 			return
 		}
 	}
+}
+
+// servfail answers a query that could not be resolved. A client that hears
+// nothing waits and asks again. It returns nil if query is not a DNS query.
+func servfail(query []byte) []byte {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil || h.Response {
+		return nil
+	}
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil
+	}
+	m := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID: h.ID, Response: true, OpCode: h.OpCode, RecursionDesired: h.RecursionDesired,
+			RecursionAvailable: true, RCode: dnsmessage.RCodeServerFailure,
+		},
+		Questions: qs,
+	}
+	b, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // clientAddrPort best-effort converts a peer address for dns.Manager's
