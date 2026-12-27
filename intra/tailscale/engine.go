@@ -42,7 +42,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -156,7 +155,7 @@ type Engine struct {
 // NewEngine constructs an Engine. stateDir persists node identity across app
 // restarts (pass "" for memory-only state). cb may be nil.
 func NewEngine(stateDir string, cb Callback) (*Engine, error) {
-	logf := logger.Logf(log.Printf)
+	logf := logger.Logf(backendLogf)
 
 	// Android app processes have no writable default temp/cache dirs, which
 	// makes logpolicy.LogsDir panic ("no safe place found to store log
@@ -324,7 +323,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		UpdatePrefs: prefs,
 		AuthKey:     authKey,
 	}
-	log.Printf("ts-engine: starting backend (control=%q, hostname=%q, authkey=%v)",
+	elog.Printf("ts-engine: starting backend (control=%q, hostname=%q, authkey=%v)",
 		controlURL, hostname, authKey != "")
 	if err := e.lb.Start(opts); err != nil {
 		ln.Close()
@@ -367,9 +366,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	userDialWithLog := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := e.userDial(ctx, network, addr)
 		if err != nil {
-			log.Printf("ts-socks5: UserDial %s %s failed: %v", network, addr, err)
-		} else {
-			log.Printf("ts-socks5: UserDial %s %s ok", network, addr)
+			failLogf("ts-socks5: %s dial failed: %s", network, errReason(err))
 		}
 		return conn, err
 	}
@@ -412,7 +409,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	}
 
 	socksSrv := &socks5.Server{
-		Logf:     logger.WithPrefix(log.Printf, "ts-socks5: "),
+		Logf:     logger.Discard, // names destinations; userDialWithLog has the reason
 		Dialer:   userDialWithLog,
 		Username: user,
 		Password: pass,
@@ -435,7 +432,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	}
 
 	e.started = true
-	log.Printf("ts-engine: started; socks5 on %s, dns on %s", Socks5Addr, DNSAddr)
+	elog.Printf("ts-engine: started; socks5 on %s, dns on %s", Socks5Addr, DNSAddr)
 	return nil
 }
 
@@ -502,7 +499,7 @@ func (e *Engine) Stop() {
 	}
 	e.closeLocked()
 	e.started = false
-	log.Printf("ts-engine: stopped")
+	elog.Printf("ts-engine: stopped")
 }
 
 // closeLocked releases every resource the engine may hold, in dependency
@@ -597,7 +594,7 @@ func (e *Engine) retryExitNode() {
 		return
 	}
 	if err := e.applyExitNodeLocked(sel); err != nil {
-		log.Printf("ts-engine: %v", err)
+		elog.Printf("ts-engine: %v", err)
 	}
 }
 
@@ -1016,7 +1013,7 @@ func (e *Engine) startDNSRelay(ctx context.Context) error {
 	}()
 	go e.serveDNSUDP(ctx, udpLn)
 	go e.serveDNSTCP(ctx, &trackingListener{Listener: tcpLn, conns: &e.conns})
-	log.Printf("ts-dns: serving %s via dns.Manager", DNSAddr)
+	elog.Printf("ts-dns: serving %s via dns.Manager", DNSAddr)
 	return nil
 }
 
@@ -1135,11 +1132,11 @@ func (e *Engine) serveDNSUDP(ctx context.Context, pc net.PacketConn) {
 func (e *Engine) relayUDPQuery(ctx context.Context, pc net.PacketConn, client net.Addr, query []byte) {
 	resp, err := e.queryDNS(ctx, query, "udp", clientAddrPort(client))
 	if err != nil {
-		log.Printf("ts-dns: udp query: %v", err)
+		failLogf("ts-dns: udp query: %s", errReason(err))
 		return
 	}
 	if _, err := pc.WriteTo(resp, client); err != nil {
-		log.Printf("ts-dns: udp write client: %v", err)
+		elog.Printf("ts-dns: udp write client: %v", err)
 	}
 }
 
@@ -1166,7 +1163,7 @@ func (e *Engine) handleDNSTCPConn(ctx context.Context, conn net.Conn) {
 		resp, err := e.queryDNS(tctx, query, "tcp", clientAddrPort(conn.RemoteAddr()))
 		cancel()
 		if err != nil {
-			log.Printf("ts-dns: tcp query: %v", err)
+			failLogf("ts-dns: tcp query: %s", errReason(err))
 			return
 		}
 		if err := writeTCPMessage(conn, resp); err != nil {
@@ -1254,7 +1251,7 @@ func (e *Engine) watchNotifications(ctx context.Context) {
 
 func (e *Engine) reportErr(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	log.Printf("ts-engine: %s", msg)
+	elog.Printf("ts-engine: %s", msg)
 	if e.cb != nil {
 		e.cb.OnError(msg)
 	}
@@ -1270,7 +1267,7 @@ func deadLogID() logid.PrivateID {
 // engineLogMaxBytes caps engine.log before it rotates to engine.log.1.
 const engineLogMaxBytes = 2 << 20 // 2 MiB
 
-// setupPersistentLog tees the default logger into a size-aware rotating file
+// setupPersistentLog tees the engine's logger into a size-aware rotating file
 // so engine diagnostics survive Rethink's small in-memory console ring.
 func setupPersistentLog(path string) {
 	if fi, err := os.Stat(path); err == nil && fi.Size() >= engineLogMaxBytes {
@@ -1281,7 +1278,7 @@ func setupPersistentLog(path string) {
 	if err != nil {
 		return
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, rw))
+	elog.SetOutput(privateFilter{io.MultiWriter(os.Stderr, rw)})
 }
 
 // rotatingWriter is a mutex-protected io.Writer that renames path to path.1
