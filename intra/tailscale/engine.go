@@ -129,7 +129,9 @@ type Engine struct {
 	dns    *dns.Manager
 
 	socksLn net.Listener
+	ctx     context.Context // from Start to Stop
 	cancel  context.CancelFunc
+	logouts sync.WaitGroup // Logout uses lb without e.mu
 
 	dnsUdp net.PacketConn
 	dnsTcp net.Listener
@@ -398,7 +400,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 
 	e.socksLn = ln
 	e.socksUser, e.socksPass = user, pass
-	e.cancel = cancel
+	e.ctx, e.cancel = ctx, cancel
 
 	// From here on netstack is running and cannot be started again: any
 	// failure must dispose of every resource and mark the engine stopped so
@@ -447,14 +449,29 @@ func (e *Engine) LoginInteractive() error {
 	return e.lb.StartLoginInteractive(context.Background())
 }
 
-// Logout forgets the current node identity and returns to NeedsLogin.
+const logoutTimeout = 12 * time.Second
+
+// Logout forgets the current node identity and returns to NeedsLogin. It fails
+// if the control server does not answer in time. The server then still knows
+// the node, but this engine is switched off and cannot log out again: replace
+// it by a new one.
 func (e *Engine) Logout() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.started {
+		e.mu.Unlock()
 		return fmt.Errorf("engine not started")
 	}
-	return e.lb.Logout(context.Background(), ipnauth.Self)
+	e.logouts.Add(1)
+	defer e.logouts.Done()
+	ctx, cancel := context.WithTimeout(e.ctx, logoutTimeout)
+	defer cancel()
+	e.mu.Unlock() // everything else would have to wait for the server, too
+
+	err := e.lb.Logout(ctx, ipnauth.Self)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("logout: no answer from the control server: %w", ctx.Err())
+	}
+	return err
 }
 
 // Stop shuts the engine down. It is safe to call more than once and on an
@@ -509,6 +526,7 @@ func (e *Engine) closeLocked() {
 		e.cancel()
 		e.cancel = nil
 	}
+	e.logouts.Wait() // short: they end with the context
 	// Close netstack before the backend so its gVisor goroutines exit while
 	// the backend that feeds them is still alive.
 	if e.ns != nil {
