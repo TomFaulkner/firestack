@@ -34,6 +34,7 @@
 package tailscale
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -48,10 +49,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "tailscale.com/feature/condregister" // register optional features
 
+	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
@@ -143,6 +146,9 @@ type Engine struct {
 	// reach the tailnet, bypassing Rethink's per-app assignment.
 	socksUser string
 	socksPass string
+
+	// exitNode is the choice given to SetExitNode; nil or "" means none.
+	exitNode atomic.Pointer[string]
 }
 
 // NewEngine constructs an Engine. stateDir persists node identity across app
@@ -357,7 +363,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		return ok
 	}
 	userDialWithLog := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := e.dialer.UserDial(ctx, network, addr)
+		conn, err := e.userDial(ctx, network, addr)
 		if err != nil {
 			log.Printf("ts-socks5: UserDial %s %s failed: %v", network, addr, err)
 		} else {
@@ -519,18 +525,133 @@ func (e *Engine) closeLocked() {
 //	"auto:any"  use any available exit node
 //	node ID     stable ID of an exit node (e.g. from StatusJSON peers)
 //	IP          tailnet IP of an exit node
+//
+// While an exit node is chosen but not available, connections are refused, and
+// the DNS server only knows the devices of the tailnet.
 func (e *Engine) SetExitNode(idOrIP string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.started {
 		return fmt.Errorf("engine not started")
 	}
+	e.exitNode.Store(&idOrIP) // from here on nothing goes out directly
+	return e.applyExitNodeLocked(idOrIP)
+}
+
+func (e *Engine) applyExitNodeLocked(idOrIP string) error {
 	// resolve node names (e.g. "alma") to stable IDs via the peers list
 	resolved := e.resolveExitNodeLocked(idOrIP)
 	if _, err := e.lb.EditPrefs(exitNodePrefs(idOrIP, resolved)); err != nil {
 		return fmt.Errorf("set exit node: %w", err)
 	}
 	return nil
+}
+
+// retryExitNode looks up the chosen name again. SetExitNode cannot resolve a
+// name before the engine knows the tailnet, or while no node has that name.
+func (e *Engine) retryExitNode() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.started || !e.wantsExitNode() {
+		return
+	}
+	sel := *e.exitNode.Load()
+	if _, err := netip.ParseAddr(sel); err == nil || strings.EqualFold(sel, AutoAnyExitNode) {
+		return // the backend resolves these by itself
+	}
+	cur := e.lb.Prefs().ExitNodeID()
+	for _, p := range e.lb.Status().Peer {
+		if p != nil && p.ID == cur && p.ExitNodeOption && peerMatchesQuery(p.HostName, p.DNSName, sel) {
+			return // two devices can share a name: stay with this one while it is there
+		}
+	}
+	if e.resolveExitNodeLocked(sel) == string(cur) {
+		return
+	}
+	if err := e.applyExitNodeLocked(sel); err != nil {
+		log.Printf("ts-engine: %v", err)
+	}
+}
+
+func (e *Engine) wantsExitNode() bool {
+	sel := e.exitNode.Load()
+	return sel != nil && *sel != ""
+}
+
+var errNoExitNode = errors.New("exit node is not available")
+
+// userDial connects a SOCKS5 client. tsdial's own UserDial takes the plain
+// network when no peer is responsible for the address. That is also the case
+// while the chosen exit node is unknown, and then nothing may go out.
+func (e *Engine) userDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !e.wantsExitNode() {
+		return e.dialer.UserDial(ctx, network, addr)
+	}
+	if _, err := netip.ParseAddrPort(addr); err != nil && e.exitNodeMissing() {
+		if host, _, err := net.SplitHostPort(addr); err != nil || !e.knowsName(host) {
+			return nil, errNoExitNode // looking up the name would tell it to the plain network
+		}
+	}
+	ipp, _, err := e.dialer.UserDialPlan(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := e.lb.PeerForIP(ipp.Addr()); !ok {
+		return nil, errNoExitNode
+	}
+	if strings.HasPrefix(network, "udp") {
+		return e.dialer.NetstackDialUDP(ctx, ipp)
+	}
+	return e.dialer.NetstackDialTCP(ctx, ipp)
+}
+
+// exitNodeMissing reports whether an exit node is chosen, but no device of the
+// tailnet takes traffic for the internet.
+func (e *Engine) exitNodeMissing() bool {
+	if !e.wantsExitNode() {
+		return false
+	}
+	p, ok := e.lb.PeerForIP(netip.AddrFrom4([4]byte{192, 0, 2, 1})) // any public address
+	return !ok || p.Route.Bits() != 0                               // or a subnet with just this one
+}
+
+// knowsName reports whether name is one of the tailnet's devices, which the
+// engine resolves without asking anybody. It can ask others about the rest of
+// the tailnet's domain.
+func (e *Engine) knowsName(name string) bool {
+	name = normalizePeerName(name)
+	st := e.lb.Status()
+	if name == "" {
+		return false
+	}
+	if st.Self != nil && normalizePeerName(st.Self.DNSName) == name {
+		return true
+	}
+	for _, p := range st.Peer {
+		if p != nil && normalizePeerName(p.DNSName) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// queryDNS answers a DNS query. While the chosen exit node is missing, the
+// backend would ask other DNS servers over the plain network.
+func (e *Engine) queryDNS(ctx context.Context, query []byte, family string, from netip.AddrPort) ([]byte, error) {
+	if e.exitNodeMissing() {
+		var p dnsmessage.Parser
+		if _, err := p.Start(query); err != nil {
+			return nil, err
+		}
+		q, err := p.Question()
+		if err != nil {
+			return nil, err
+		}
+		if !e.knowsName(q.Name.String()) {
+			return nil, errNoExitNode
+		}
+	}
+	return e.dns.Query(ctx, query, family, from)
 }
 
 // exitNodePrefs builds the MaskedPrefs for SetExitNode. idOrIP is the raw
@@ -575,7 +696,8 @@ func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 }
 
 // resolveExitNodeLocked resolves a node name to its StableID using the peers
-// list. Must be called with e.mu held. Returns the input unchanged if no match.
+// list. Must be called with e.mu held. Returns the input unchanged if no exit
+// node has that name.
 func (e *Engine) resolveExitNodeLocked(nameOrIP string) string {
 	if _, err := netip.ParseAddr(nameOrIP); err == nil {
 		return nameOrIP
@@ -584,15 +706,14 @@ func (e *Engine) resolveExitNodeLocked(nameOrIP string) string {
 	if st == nil {
 		return nameOrIP
 	}
+	best := "" // several devices can share a name, and st.Peer has no order
 	for _, p := range st.Peer {
-		if p == nil {
-			continue
-		}
-		if peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) {
-			return string(p.ID)
+		if p != nil && p.ExitNodeOption && peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) &&
+			(best == "" || string(p.ID) < best) {
+			best = string(p.ID)
 		}
 	}
-	return nameOrIP
+	return cmp.Or(best, nameOrIP)
 }
 
 // normalizePeerName lower-cases a host or DNS name and strips one trailing
@@ -979,7 +1100,7 @@ func (e *Engine) serveDNSUDP(ctx context.Context, pc net.PacketConn) {
 }
 
 func (e *Engine) relayUDPQuery(ctx context.Context, pc net.PacketConn, client net.Addr, query []byte) {
-	resp, err := e.dns.Query(ctx, query, "udp", clientAddrPort(client))
+	resp, err := e.queryDNS(ctx, query, "udp", clientAddrPort(client))
 	if err != nil {
 		log.Printf("ts-dns: udp query: %v", err)
 		return
@@ -1009,7 +1130,7 @@ func (e *Engine) handleDNSTCPConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		resp, err := e.dns.Query(tctx, query, "tcp", clientAddrPort(conn.RemoteAddr()))
+		resp, err := e.queryDNS(tctx, query, "tcp", clientAddrPort(conn.RemoteAddr()))
 		cancel()
 		if err != nil {
 			log.Printf("ts-dns: tcp query: %v", err)
@@ -1070,9 +1191,13 @@ func writeTCPMessage(c net.Conn, msg []byte) error {
 func (e *Engine) watchNotifications(ctx context.Context) {
 	// State + BrowseToURL changes are always delivered to watchers;
 	// the Initial* opts request the corresponding first-message fields.
-	mask := ipn.NotifyInitialState | ipn.NotifyInitialHealthState
+	mask := ipn.NotifyInitialState | ipn.NotifyInitialHealthState |
+		ipn.NotifyPeerPatches
 	// blocks until ctx is canceled or the watch is closed
 	e.lb.WatchNotifications(ctx, mask, func() {}, func(n *ipn.Notify) bool {
+		if n.State != nil || n.SelfChange != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 {
+			go e.retryExitNode() // not here: Stop holds the lock
+		}
 		if n.State != nil && e.cb != nil {
 			e.cb.OnStateChange(int(*n.State))
 		}
