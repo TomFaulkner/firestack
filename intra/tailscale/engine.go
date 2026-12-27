@@ -52,6 +52,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/celzero/firestack/intra/tailscale/internal/socks5"
 	_ "tailscale.com/feature/condregister" // register optional features
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -63,7 +64,6 @@ import (
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
-	"tailscale.com/net/socks5"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/paths"
 	"tailscale.com/tailcfg"
