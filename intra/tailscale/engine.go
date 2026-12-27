@@ -533,6 +533,17 @@ func (e *Engine) closeLocked() {
 	if e.lb != nil {
 		e.lb.Shutdown()
 	}
+	if e.sys == nil {
+		return
+	}
+	// the backend does not own these, so it does not close them
+	if m, ok := e.sys.NetMon.GetOK(); ok {
+		m.Close()
+	}
+	if e.dialer != nil {
+		e.dialer.Close()
+	}
+	e.sys.Bus.Get().Close()
 }
 
 // SetExitNode routes proxied traffic via an exit node. idOrIP may be:
