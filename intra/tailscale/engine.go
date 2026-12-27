@@ -201,9 +201,7 @@ func NewEngine(stateDir string, cb Callback) (*Engine, error) {
 	// tailscale-android. Register before netmon.New so its initial snapshot
 	// uses it.
 	if cb != nil {
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return parseInterfacesJSON(cb.GetInterfacesAsJson())
-		})
+		appInterfaces.Store(&cb)
 	}
 
 	netMon, err := netmon.New(sys.Bus.Get(), logf)
@@ -1473,6 +1471,28 @@ type ifaceJSON struct {
 	PointToPt bool       `json:"pointToPoint"`
 	Multicast bool       `json:"multicast"`
 	Addrs     []addrJSON `json:"addrs"`
+}
+
+// appInterfaces is the callback of the newest engine. Tailscale's packages ask for the
+// network interfaces through one function per process, and read it without a lock: an
+// engine that has just been stopped can still do so while the next one is created.
+var appInterfaces atomic.Pointer[Callback]
+
+func init() {
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		if cb := appInterfaces.Load(); cb != nil {
+			return parseInterfacesJSON((*cb).GetInterfacesAsJson())
+		}
+		ifs, err := net.Interfaces()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]netmon.Interface, len(ifs))
+		for i := range ifs {
+			out[i].Interface = &ifs[i]
+		}
+		return out, nil
+	})
 }
 
 // parseInterfacesJSON converts the JSON payload produced by Kotlin's
