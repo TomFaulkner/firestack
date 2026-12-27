@@ -67,6 +67,7 @@ import (
 	"tailscale.com/tsd"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
+	"tailscale.com/types/nettype"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/netstack"
 )
@@ -556,7 +557,7 @@ func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 		p.Prefs.AutoExitNode = ipn.AnyExitNode
 	default:
 		// Leave AutoExitNodeSet unset: adjustEditPrefsLocked in tailscale
-		// v1.102.3 clears automatic selection itself when ExitNodeID/IP is
+		// v1.106.7 clears automatic selection itself when ExitNodeID/IP is
 		// set without it. Setting AutoExitNodeSet with an empty value would
 		// instead make it clear the requested ExitNodeID whenever the
 		// current ExitNodeID is still unresolved (auto:any).
@@ -929,6 +930,22 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
+// CloseWrite passes the end of a server's answer on to the client. The SOCKS5
+// server looks for this method and, without it, leaves the client waiting.
+func (c *trackedConn) CloseWrite() error {
+	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
+		return hc.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+func (c *trackedConn) CloseRead() error {
+	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
+		return hc.CloseRead()
+	}
+	return errors.ErrUnsupported
+}
+
 // trackingListener registers every accepted connection in conns.
 type trackingListener struct {
 	net.Listener
@@ -1053,8 +1070,7 @@ func writeTCPMessage(c net.Conn, msg []byte) error {
 func (e *Engine) watchNotifications(ctx context.Context) {
 	// State + BrowseToURL changes are always delivered to watchers;
 	// the Initial* opts request the corresponding first-message fields.
-	mask := ipn.NotifyInitialState | ipn.NotifyInitialNetMap |
-		ipn.NotifyInitialHealthState
+	mask := ipn.NotifyInitialState | ipn.NotifyInitialHealthState
 	// blocks until ctx is canceled or the watch is closed
 	e.lb.WatchNotifications(ctx, mask, func() {}, func(n *ipn.Notify) bool {
 		if n.State != nil && e.cb != nil {
