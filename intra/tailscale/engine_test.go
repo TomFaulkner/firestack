@@ -215,6 +215,30 @@ func TestRotatingWriterRotates(t *testing.T) {
 	}
 }
 
+func TestRotatingWriterKeepsArchiveForOneLongLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	if err := os.WriteFile(path+".1", []byte("older"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := newRotatingWriter(path, 100)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer w.Close()
+	if _, err := w.Write([]byte(strings.Repeat("a", 101))); err != nil {
+		t.Fatalf("long line: %v", err)
+	}
+	if b, _ := os.ReadFile(path + ".1"); string(b) != "older" {
+		t.Errorf("an empty log replaced the archive, which is now %q", b)
+	}
+	if _, err := w.Write([]byte("next")); err != nil {
+		t.Fatalf("next line: %v", err)
+	}
+	if b, _ := os.ReadFile(path + ".1"); len(b) != 101 {
+		t.Errorf("not rotated: the archive has %d bytes", len(b))
+	}
+}
+
 func TestRotatingWriterRecoversAfterRotationFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "engine.log")

@@ -34,6 +34,7 @@
 package tailscale
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -41,17 +42,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/celzero/firestack/intra/tailscale/internal/socks5"
 	_ "tailscale.com/feature/condregister" // register optional features
 
+	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
@@ -60,13 +63,13 @@ import (
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
-	"tailscale.com/net/socks5"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/paths"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
+	"tailscale.com/types/nettype"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/netstack"
 )
@@ -125,7 +128,9 @@ type Engine struct {
 	dns    *dns.Manager
 
 	socksLn net.Listener
+	ctx     context.Context // from Start to Stop
 	cancel  context.CancelFunc
+	logouts sync.WaitGroup // Logout uses lb without e.mu
 
 	dnsUdp net.PacketConn
 	dnsTcp net.Listener
@@ -142,12 +147,15 @@ type Engine struct {
 	// reach the tailnet, bypassing Rethink's per-app assignment.
 	socksUser string
 	socksPass string
+
+	// exitNode is the choice given to SetExitNode; nil or "" means none.
+	exitNode atomic.Pointer[string]
 }
 
 // NewEngine constructs an Engine. stateDir persists node identity across app
 // restarts (pass "" for memory-only state). cb may be nil.
 func NewEngine(stateDir string, cb Callback) (*Engine, error) {
-	logf := logger.Logf(log.Printf)
+	logf := logger.Logf(backendLogf)
 
 	// Android app processes have no writable default temp/cache dirs, which
 	// makes logpolicy.LogsDir panic ("no safe place found to store log
@@ -193,9 +201,7 @@ func NewEngine(stateDir string, cb Callback) (*Engine, error) {
 	// tailscale-android. Register before netmon.New so its initial snapshot
 	// uses it.
 	if cb != nil {
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return parseInterfacesJSON(cb.GetInterfacesAsJson())
-		})
+		appInterfaces.Store(&cb)
 	}
 
 	netMon, err := netmon.New(sys.Bus.Get(), logf)
@@ -315,7 +321,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		UpdatePrefs: prefs,
 		AuthKey:     authKey,
 	}
-	log.Printf("ts-engine: starting backend (control=%q, hostname=%q, authkey=%v)",
+	elog.Printf("ts-engine: starting backend (control=%q, hostname=%q, authkey=%v)",
 		controlURL, hostname, authKey != "")
 	if err := e.lb.Start(opts); err != nil {
 		ln.Close()
@@ -356,11 +362,9 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		return ok
 	}
 	userDialWithLog := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := e.dialer.UserDial(ctx, network, addr)
+		conn, err := e.userDial(ctx, network, addr)
 		if err != nil {
-			log.Printf("ts-socks5: UserDial %s %s failed: %v", network, addr, err)
-		} else {
-			log.Printf("ts-socks5: UserDial %s %s ok", network, addr)
+			failLogf("ts-socks5: %s dial failed: %s", network, errReason(err))
 		}
 		return conn, err
 	}
@@ -391,7 +395,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 
 	e.socksLn = ln
 	e.socksUser, e.socksPass = user, pass
-	e.cancel = cancel
+	e.ctx, e.cancel = ctx, cancel
 
 	// From here on netstack is running and cannot be started again: any
 	// failure must dispose of every resource and mark the engine stopped so
@@ -403,10 +407,11 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	}
 
 	socksSrv := &socks5.Server{
-		Logf:     logger.WithPrefix(log.Printf, "ts-socks5: "),
+		Logf:     logger.Discard, // names destinations; userDialWithLog has the reason
 		Dialer:   userDialWithLog,
 		Username: user,
 		Password: pass,
+		AllowUDP: ownUDPSocket,
 	}
 	socksLn := &trackingListener{Listener: ln, conns: &e.conns}
 	go func() {
@@ -416,7 +421,15 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		}
 	}()
 
-	go e.watchNotifications(ctx)
+	go func() {
+		for ctx.Err() == nil {
+			e.watchNotifications(ctx) // ends early if a callback was slow and it fell behind
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}()
 
 	// loopback DNS relay; without it MagicDNS-suffixed queries have no
 	// firestack transport to land on, so treat a failure as fatal.
@@ -425,7 +438,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	}
 
 	e.started = true
-	log.Printf("ts-engine: started; socks5 on %s, dns on %s", Socks5Addr, DNSAddr)
+	elog.Printf("ts-engine: started; socks5 on %s, dns on %s", Socks5Addr, DNSAddr)
 	return nil
 }
 
@@ -440,14 +453,29 @@ func (e *Engine) LoginInteractive() error {
 	return e.lb.StartLoginInteractive(context.Background())
 }
 
-// Logout forgets the current node identity and returns to NeedsLogin.
+const logoutTimeout = 12 * time.Second
+
+// Logout forgets the current node identity and returns to NeedsLogin. It fails
+// if the control server does not answer in time. The server then still knows
+// the node, but this engine is switched off and cannot log out again: replace
+// it by a new one.
 func (e *Engine) Logout() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.started {
+		e.mu.Unlock()
 		return fmt.Errorf("engine not started")
 	}
-	return e.lb.Logout(context.Background(), ipnauth.Self)
+	e.logouts.Add(1)
+	defer e.logouts.Done()
+	ctx, cancel := context.WithTimeout(e.ctx, logoutTimeout)
+	defer cancel()
+	e.mu.Unlock() // everything else would have to wait for the server, too
+
+	err := e.lb.Logout(ctx, ipnauth.Self)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("logout: no answer from the control server: %w", ctx.Err())
+	}
+	return err
 }
 
 // Stop shuts the engine down. It is safe to call more than once and on an
@@ -477,7 +505,7 @@ func (e *Engine) Stop() {
 	}
 	e.closeLocked()
 	e.started = false
-	log.Printf("ts-engine: stopped")
+	elog.Printf("ts-engine: stopped")
 }
 
 // closeLocked releases every resource the engine may hold, in dependency
@@ -502,6 +530,7 @@ func (e *Engine) closeLocked() {
 		e.cancel()
 		e.cancel = nil
 	}
+	e.logouts.Wait() // short: they end with the context
 	// Close netstack before the backend so its gVisor goroutines exit while
 	// the backend that feeds them is still alive.
 	if e.ns != nil {
@@ -510,6 +539,17 @@ func (e *Engine) closeLocked() {
 	if e.lb != nil {
 		e.lb.Shutdown()
 	}
+	if e.sys == nil {
+		return
+	}
+	// the backend does not own these, so it does not close them
+	if m, ok := e.sys.NetMon.GetOK(); ok {
+		m.Close()
+	}
+	if e.dialer != nil {
+		e.dialer.Close()
+	}
+	e.sys.Bus.Get().Close()
 }
 
 // SetExitNode routes proxied traffic via an exit node. idOrIP may be:
@@ -518,18 +558,142 @@ func (e *Engine) closeLocked() {
 //	"auto:any"  use any available exit node
 //	node ID     stable ID of an exit node (e.g. from StatusJSON peers)
 //	IP          tailnet IP of an exit node
+//
+// While an exit node is chosen but not available, connections are refused, and
+// the DNS server only knows the devices of the tailnet. Another choice than
+// before ends the open connections.
 func (e *Engine) SetExitNode(idOrIP string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.started {
 		return fmt.Errorf("engine not started")
 	}
+	// from here on nothing goes out directly
+	old := ""
+	if p := e.exitNode.Swap(&idOrIP); p != nil {
+		old = *p
+	}
+	if old != idOrIP {
+		// open connections would stay on the old path for as long as they live
+		defer e.conns.closeOpen()
+	}
+	return e.applyExitNodeLocked(idOrIP)
+}
+
+func (e *Engine) applyExitNodeLocked(idOrIP string) error {
 	// resolve node names (e.g. "alma") to stable IDs via the peers list
 	resolved := e.resolveExitNodeLocked(idOrIP)
 	if _, err := e.lb.EditPrefs(exitNodePrefs(idOrIP, resolved)); err != nil {
 		return fmt.Errorf("set exit node: %w", err)
 	}
 	return nil
+}
+
+// retryExitNode looks up the chosen name again. SetExitNode cannot resolve a
+// name before the engine knows the tailnet, or while no node has that name.
+func (e *Engine) retryExitNode() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.started || !e.wantsExitNode() {
+		return
+	}
+	sel := *e.exitNode.Load()
+	if _, err := netip.ParseAddr(sel); err == nil || strings.EqualFold(sel, AutoAnyExitNode) {
+		return // the backend resolves these by itself
+	}
+	cur := e.lb.Prefs().ExitNodeID()
+	for _, p := range e.lb.Status().Peer {
+		if p != nil && p.ID == cur && p.ExitNodeOption && peerMatchesQuery(p.HostName, p.DNSName, sel) {
+			return // two devices can share a name: stay with this one while it is there
+		}
+	}
+	if e.resolveExitNodeLocked(sel) == string(cur) {
+		return
+	}
+	if err := e.applyExitNodeLocked(sel); err != nil {
+		elog.Printf("ts-engine: %v", err)
+	}
+}
+
+func (e *Engine) wantsExitNode() bool {
+	sel := e.exitNode.Load()
+	return sel != nil && *sel != ""
+}
+
+var errNoExitNode = errors.New("exit node is not available")
+
+// userDial connects a SOCKS5 client. tsdial's own UserDial takes the plain
+// network when no peer is responsible for the address. That is also the case
+// while the chosen exit node is unknown, and then nothing may go out.
+func (e *Engine) userDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !e.wantsExitNode() {
+		return e.dialer.UserDial(ctx, network, addr)
+	}
+	if _, err := netip.ParseAddrPort(addr); err != nil && e.exitNodeMissing() {
+		if host, _, err := net.SplitHostPort(addr); err != nil || !e.knowsName(host) {
+			return nil, errNoExitNode // looking up the name would tell it to the plain network
+		}
+	}
+	ipp, _, err := e.dialer.UserDialPlan(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := e.lb.PeerForIP(ipp.Addr()); !ok {
+		return nil, errNoExitNode
+	}
+	if strings.HasPrefix(network, "udp") {
+		return e.dialer.NetstackDialUDP(ctx, ipp)
+	}
+	return e.dialer.NetstackDialTCP(ctx, ipp)
+}
+
+// exitNodeMissing reports whether an exit node is chosen, but no device of the
+// tailnet takes traffic for the internet.
+func (e *Engine) exitNodeMissing() bool {
+	if !e.wantsExitNode() {
+		return false
+	}
+	p, ok := e.lb.PeerForIP(netip.AddrFrom4([4]byte{192, 0, 2, 1})) // any public address
+	return !ok || p.Route.Bits() != 0                               // or a subnet with just this one
+}
+
+// knowsName reports whether name is one of the tailnet's devices, which the
+// engine resolves without asking anybody. It can ask others about the rest of
+// the tailnet's domain.
+func (e *Engine) knowsName(name string) bool {
+	name = normalizePeerName(name)
+	st := e.lb.Status()
+	if name == "" {
+		return false
+	}
+	if st.Self != nil && normalizePeerName(st.Self.DNSName) == name {
+		return true
+	}
+	for _, p := range st.Peer {
+		if p != nil && normalizePeerName(p.DNSName) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// queryDNS answers a DNS query. While the chosen exit node is missing, the
+// backend would ask other DNS servers over the plain network.
+func (e *Engine) queryDNS(ctx context.Context, query []byte, family string, from netip.AddrPort) ([]byte, error) {
+	if e.exitNodeMissing() {
+		var p dnsmessage.Parser
+		if _, err := p.Start(query); err != nil {
+			return nil, err
+		}
+		q, err := p.Question()
+		if err != nil {
+			return nil, err
+		}
+		if !e.knowsName(q.Name.String()) {
+			return nil, errNoExitNode
+		}
+	}
+	return e.dns.Query(ctx, query, family, from)
 }
 
 // exitNodePrefs builds the MaskedPrefs for SetExitNode. idOrIP is the raw
@@ -556,7 +720,7 @@ func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 		p.Prefs.AutoExitNode = ipn.AnyExitNode
 	default:
 		// Leave AutoExitNodeSet unset: adjustEditPrefsLocked in tailscale
-		// v1.102.3 clears automatic selection itself when ExitNodeID/IP is
+		// v1.106.7 clears automatic selection itself when ExitNodeID/IP is
 		// set without it. Setting AutoExitNodeSet with an empty value would
 		// instead make it clear the requested ExitNodeID whenever the
 		// current ExitNodeID is still unresolved (auto:any).
@@ -574,7 +738,8 @@ func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 }
 
 // resolveExitNodeLocked resolves a node name to its StableID using the peers
-// list. Must be called with e.mu held. Returns the input unchanged if no match.
+// list. Must be called with e.mu held. Returns the input unchanged if no exit
+// node has that name.
 func (e *Engine) resolveExitNodeLocked(nameOrIP string) string {
 	if _, err := netip.ParseAddr(nameOrIP); err == nil {
 		return nameOrIP
@@ -583,15 +748,14 @@ func (e *Engine) resolveExitNodeLocked(nameOrIP string) string {
 	if st == nil {
 		return nameOrIP
 	}
+	best := "" // several devices can share a name, and st.Peer has no order
 	for _, p := range st.Peer {
-		if p == nil {
-			continue
-		}
-		if peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) {
-			return string(p.ID)
+		if p != nil && p.ExitNodeOption && peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) &&
+			(best == "" || string(p.ID) < best) {
+			best = string(p.ID)
 		}
 	}
-	return nameOrIP
+	return cmp.Or(best, nameOrIP)
 }
 
 // normalizePeerName lower-cases a host or DNS name and strips one trailing
@@ -866,7 +1030,7 @@ func (e *Engine) startDNSRelay(ctx context.Context) error {
 	}()
 	go e.serveDNSUDP(ctx, udpLn)
 	go e.serveDNSTCP(ctx, &trackingListener{Listener: tcpLn, conns: &e.conns})
-	log.Printf("ts-dns: serving %s via dns.Manager", DNSAddr)
+	elog.Printf("ts-dns: serving %s via dns.Manager", DNSAddr)
 	return nil
 }
 
@@ -900,9 +1064,14 @@ func (c *connSet) remove(conn net.Conn) {
 }
 
 // closeAll closes every tracked connection and rejects future ones.
-func (c *connSet) closeAll() {
+func (c *connSet) closeAll() { c.closeConns(true) }
+
+// closeOpen closes every tracked connection; new ones are still welcome.
+func (c *connSet) closeOpen() { c.closeConns(false) }
+
+func (c *connSet) closeConns(last bool) {
 	c.mu.Lock()
-	c.closed = true
+	c.closed = c.closed || last
 	conns := c.conns
 	c.conns = nil
 	c.mu.Unlock()
@@ -927,6 +1096,22 @@ type trackedConn struct {
 func (c *trackedConn) Close() error {
 	c.once.Do(func() { c.set.remove(c) })
 	return c.Conn.Close()
+}
+
+// CloseWrite passes the end of a server's answer on to the client. The SOCKS5
+// server looks for this method and, without it, leaves the client waiting.
+func (c *trackedConn) CloseWrite() error {
+	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
+		return hc.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+func (c *trackedConn) CloseRead() error {
+	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
+		return hc.CloseRead()
+	}
+	return errors.ErrUnsupported
 }
 
 // trackingListener registers every accepted connection in conns.
@@ -961,14 +1146,21 @@ func (e *Engine) serveDNSUDP(ctx context.Context, pc net.PacketConn) {
 	}
 }
 
+// Clients ask again after 5s; an answer after that would come too late.
+const udpQueryTimeout = 4 * time.Second
+
 func (e *Engine) relayUDPQuery(ctx context.Context, pc net.PacketConn, client net.Addr, query []byte) {
-	resp, err := e.dns.Query(ctx, query, "udp", clientAddrPort(client))
+	qctx, cancel := context.WithTimeout(ctx, udpQueryTimeout)
+	defer cancel()
+	resp, err := e.queryDNS(qctx, query, "udp", clientAddrPort(client))
 	if err != nil {
-		log.Printf("ts-dns: udp query: %v", err)
-		return
+		failLogf("ts-dns: udp query: %s", errReason(err))
+		if resp = servfail(query); resp == nil {
+			return
+		}
 	}
 	if _, err := pc.WriteTo(resp, client); err != nil {
-		log.Printf("ts-dns: udp write client: %v", err)
+		elog.Printf("ts-dns: udp write client: %v", err)
 	}
 }
 
@@ -992,16 +1184,44 @@ func (e *Engine) handleDNSTCPConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		resp, err := e.dns.Query(tctx, query, "tcp", clientAddrPort(conn.RemoteAddr()))
+		resp, err := e.queryDNS(tctx, query, "tcp", clientAddrPort(conn.RemoteAddr()))
 		cancel()
 		if err != nil {
-			log.Printf("ts-dns: tcp query: %v", err)
-			return
+			failLogf("ts-dns: tcp query: %s", errReason(err))
+			if resp = servfail(query); resp == nil {
+				return
+			}
 		}
 		if err := writeTCPMessage(conn, resp); err != nil {
 			return
 		}
 	}
+}
+
+// servfail answers a query that could not be resolved. A client that hears
+// nothing waits and asks again. It returns nil if query is not a DNS query.
+func servfail(query []byte) []byte {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil || h.Response {
+		return nil
+	}
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil
+	}
+	m := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID: h.ID, Response: true, OpCode: h.OpCode, RecursionDesired: h.RecursionDesired,
+			RecursionAvailable: true, RCode: dnsmessage.RCodeServerFailure,
+		},
+		Questions: qs,
+	}
+	b, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // clientAddrPort best-effort converts a peer address for dns.Manager's
@@ -1053,10 +1273,13 @@ func writeTCPMessage(c net.Conn, msg []byte) error {
 func (e *Engine) watchNotifications(ctx context.Context) {
 	// State + BrowseToURL changes are always delivered to watchers;
 	// the Initial* opts request the corresponding first-message fields.
-	mask := ipn.NotifyInitialState | ipn.NotifyInitialNetMap |
-		ipn.NotifyInitialHealthState
+	mask := ipn.NotifyInitialState | ipn.NotifyInitialHealthState |
+		ipn.NotifyPeerPatches
 	// blocks until ctx is canceled or the watch is closed
 	e.lb.WatchNotifications(ctx, mask, func() {}, func(n *ipn.Notify) bool {
+		if n.State != nil || n.SelfChange != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 {
+			go e.retryExitNode() // not here: Stop holds the lock
+		}
 		if n.State != nil && e.cb != nil {
 			e.cb.OnStateChange(int(*n.State))
 		}
@@ -1080,7 +1303,7 @@ func (e *Engine) watchNotifications(ctx context.Context) {
 
 func (e *Engine) reportErr(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	log.Printf("ts-engine: %s", msg)
+	elog.Printf("ts-engine: %s", msg)
 	if e.cb != nil {
 		e.cb.OnError(msg)
 	}
@@ -1096,7 +1319,7 @@ func deadLogID() logid.PrivateID {
 // engineLogMaxBytes caps engine.log before it rotates to engine.log.1.
 const engineLogMaxBytes = 2 << 20 // 2 MiB
 
-// setupPersistentLog tees the default logger into a size-aware rotating file
+// setupPersistentLog tees the engine's logger into a size-aware rotating file
 // so engine diagnostics survive Rethink's small in-memory console ring.
 func setupPersistentLog(path string) {
 	if fi, err := os.Stat(path); err == nil && fi.Size() >= engineLogMaxBytes {
@@ -1107,7 +1330,7 @@ func setupPersistentLog(path string) {
 	if err != nil {
 		return
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, rw))
+	elog.SetOutput(privateFilter{io.MultiWriter(os.Stderr, rw)})
 }
 
 // rotatingWriter is a mutex-protected io.Writer that renames path to path.1
@@ -1160,7 +1383,7 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
@@ -1248,6 +1471,28 @@ type ifaceJSON struct {
 	PointToPt bool       `json:"pointToPoint"`
 	Multicast bool       `json:"multicast"`
 	Addrs     []addrJSON `json:"addrs"`
+}
+
+// appInterfaces is the callback of the newest engine. Tailscale's packages ask for the
+// network interfaces through one function per process, and read it without a lock: an
+// engine that has just been stopped can still do so while the next one is created.
+var appInterfaces atomic.Pointer[Callback]
+
+func init() {
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		if cb := appInterfaces.Load(); cb != nil {
+			return parseInterfacesJSON((*cb).GetInterfacesAsJson())
+		}
+		ifs, err := net.Interfaces()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]netmon.Interface, len(ifs))
+		for i := range ifs {
+			out[i].Interface = &ifs[i]
+		}
+		return out, nil
+	})
 }
 
 // parseInterfacesJSON converts the JSON payload produced by Kotlin's
