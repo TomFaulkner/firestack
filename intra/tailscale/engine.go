@@ -1385,7 +1385,7 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
