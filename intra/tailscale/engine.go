@@ -423,7 +423,15 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		}
 	}()
 
-	go e.watchNotifications(ctx)
+	go func() {
+		for ctx.Err() == nil {
+			e.watchNotifications(ctx) // ends early if a callback was slow and it fell behind
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}()
 
 	// loopback DNS relay; without it MagicDNS-suffixed queries have no
 	// firestack transport to land on, so treat a failure as fatal.
