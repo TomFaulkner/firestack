@@ -416,6 +416,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		Dialer:   userDialWithLog,
 		Username: user,
 		Password: pass,
+		AllowUDP: ownUDPSocket,
 	}
 	socksLn := &trackingListener{Listener: ln, conns: &e.conns}
 	go func() {

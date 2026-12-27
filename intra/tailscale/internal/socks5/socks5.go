@@ -10,6 +10,11 @@
 // details and not any integration with Tailscale internals itself.
 //
 // The glue between this package and Tailscale is in net/socks5/tssocks.
+//
+// This is a copy of tailscale.com/net/socks5 v1.106.7 with one change, for
+// firestack: a UDP association serves a single client, which
+// [Server.AllowUDP] has to accept. The original forwards datagrams from
+// anybody who can reach the relay's port.
 package socks5
 
 import (
@@ -104,6 +109,10 @@ type Server struct {
 	// Username and Password, if set, are the credential clients must provide.
 	Username string
 	Password string
+
+	// AllowUDP reports whether sender may use a UDP association. The first
+	// sender it accepts is the only one from then on. nil refuses UDP.
+	AllowUDP func(sender net.Addr) bool
 }
 
 func (s *Server) dial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -486,7 +495,14 @@ func (c *Conn) handleUDPRequest(
 	if err != nil {
 		return fmt.Errorf("read from client: %w", err)
 	}
-	c.udpClientAddr.Store(addr)
+	if client := c.udpClientAddr.Load(); client == nil {
+		if c.srv.AllowUDP == nil || !c.srv.AllowUDP(addr) {
+			return nil
+		}
+		c.udpClientAddr.Store(addr)
+	} else if addr.String() != client.String() {
+		return nil
+	}
 	req, data, err := parseUDPRequest(buf[:n])
 	if err != nil {
 		return fmt.Errorf("parse udp request: %w", err)
